@@ -311,7 +311,7 @@ fn write_bytes_with(
                 return Err(WriteError::PermissionDenied);
             }
             if link_count(&meta) > 1 {
-                write_in_place(&target, bytes)?
+                write_in_place(&target, bytes, meta, temps)?
             } else {
                 write_atomic(&target, bytes, Some(meta), temps)?
             }
@@ -326,14 +326,55 @@ fn write_bytes_with(
     })
 }
 
-fn write_in_place(path: &Path, bytes: &[u8]) -> Result<fs::Metadata, WriteError> {
+/// Overwrites a hardlinked file without replacing its inode. A full copy of
+/// `bytes` is written next to it first, so a full disk fails the save
+/// before the file is touched. If overwriting fails part way, the copy is
+/// renamed over the file: that link is broken, but the text is kept.
+fn write_in_place(
+    path: &Path,
+    bytes: &[u8],
+    meta: fs::Metadata,
+    temps: Option<&TempFiles>,
+) -> Result<fs::Metadata, WriteError> {
+    write_in_place_with(path, bytes, meta, temps, |file, bytes| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })
+}
+
+fn write_in_place_with(
+    path: &Path,
+    bytes: &[u8],
+    meta: fs::Metadata,
+    temps: Option<&TempFiles>,
+    overwrite: impl FnOnce(&mut fs::File, &[u8]) -> io::Result<()>,
+) -> Result<fs::Metadata, WriteError> {
+    let copy = match synced_temp(path, bytes, Some(meta), temps) {
+        Ok(copy) => Some(copy),
+        // A folder we may not create files in can still hold a file we may
+        // write: overwrite it without a copy, as before.
+        Err(WriteError::PermissionDenied) => None,
+        Err(e) => return Err(e),
+    };
     let mut file = fs::OpenOptions::new()
         .write(true)
         .truncate(true)
         .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(file.metadata()?)
+    match overwrite(&mut file, bytes) {
+        Ok(()) => Ok(file.metadata()?),
+        Err(err) => match copy {
+            Some(SyncedTemp {
+                temp,
+                meta,
+                _tracked,
+            }) => {
+                temp.persist(path).map_err(|e| WriteError::from(e.error))?;
+                sync_dir(parent_of(path));
+                Ok(meta)
+            }
+            None => Err(err.into()),
+        },
+    }
 }
 
 /// Longest file name, in bytes, that common filesystems accept.
@@ -357,10 +398,31 @@ fn write_atomic(
     old: Option<fs::Metadata>,
     temps: Option<&TempFiles>,
 ) -> Result<fs::Metadata, WriteError> {
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
+    let SyncedTemp {
+        temp,
+        meta,
+        _tracked,
+    } = synced_temp(path, bytes, old, temps)?;
+    temp.persist(path).map_err(|e| WriteError::from(e.error))?;
+    sync_dir(parent_of(path));
+    Ok(meta)
+}
+
+/// A sibling temp file holding the new bytes, flushed to disk and given
+/// `old`'s permissions (mode 0o644 when there is no `old`), tracked in
+/// `temps` until it is dropped or renamed.
+struct SyncedTemp<'a> {
+    temp: tempfile::NamedTempFile,
+    meta: fs::Metadata,
+    _tracked: Option<Tracked<'a>>,
+}
+
+fn synced_temp<'a>(
+    path: &Path,
+    bytes: &[u8],
+    old: Option<fs::Metadata>,
+    temps: Option<&'a TempFiles>,
+) -> Result<SyncedTemp<'a>, WriteError> {
     let name = path
         .file_name()
         .ok_or_else(|| WriteError::Io("path has no file name".into()))?
@@ -368,18 +430,30 @@ fn write_atomic(
     let mut temp = tempfile::Builder::new()
         .prefix(&temp_prefix(&name))
         .rand_bytes(TEMP_RAND_BYTES)
-        .tempfile_in(parent)?;
-    let _tracked = temps.map(|temps| Tracked::new(temps, temp.path()));
-    match old {
-        Some(meta) => fs::set_permissions(temp.path(), meta.permissions())?,
-        None => set_new_file_mode(temp.path())?,
+        .tempfile_in(parent_of(path))?;
+    let tracked = temps.map(|temps| Tracked::new(temps, temp.path()));
+    let fill = |temp: &mut tempfile::NamedTempFile| -> io::Result<fs::Metadata> {
+        match old {
+            Some(meta) => fs::set_permissions(temp.path(), meta.permissions())?,
+            None => set_new_file_mode(temp.path())?,
+        }
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        temp.as_file().metadata()
+    };
+    let meta = fill(&mut temp)?;
+    Ok(SyncedTemp {
+        temp,
+        meta,
+        _tracked: tracked,
+    })
+}
+
+fn parent_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     }
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    let meta = temp.as_file().metadata()?;
-    temp.persist(path).map_err(|e| WriteError::from(e.error))?;
-    sync_dir(parent);
-    Ok(meta)
 }
 
 #[cfg(unix)]
@@ -584,6 +658,66 @@ mod tests {
         write_bytes(&a, b"new").unwrap();
         assert_eq!(fs::read(&a).unwrap(), b"new");
         assert_eq!(fs::read(&b).unwrap(), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_in_place_write_keeps_the_new_text() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, b"old text").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        let meta = fs::metadata(&a).unwrap();
+        // The disk fills up halfway through overwriting the file.
+        let result = write_in_place_with(&a, b"new text", meta, None, |file, bytes| {
+            file.write_all(&bytes[..3])?;
+            Err(io::Error::from(io::ErrorKind::StorageFull))
+        });
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(fs::read(&a).unwrap(), b"new text");
+        assert_eq!(
+            leftover_temps(dir.path(), ".a.txt.luc~"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_write_leaves_no_temp() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let a = dir.path().join("a.txt");
+        fs::write(&a, b"old").unwrap();
+        fs::hard_link(&a, dir.path().join("b.txt")).unwrap();
+        write_bytes(&a, b"new").unwrap();
+        assert_eq!(
+            leftover_temps(dir.path(), ".a.txt.luc~"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_in_read_only_folder_is_written_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, b"old").unwrap();
+        fs::hard_link(&a, &b).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+        let result = write_bytes(&a, b"new");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        result.unwrap();
+        assert_eq!(fs::read(&b).unwrap(), b"new");
+    }
+
+    fn leftover_temps(dir: &Path, prefix: &str) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(prefix))
+            .collect()
     }
 
     #[cfg(unix)]
