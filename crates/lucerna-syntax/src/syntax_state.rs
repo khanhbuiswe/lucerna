@@ -254,6 +254,12 @@ impl SyntaxState {
         limit: Limit,
         max_children: Option<usize>,
     ) -> ParseOutcome {
+        // A WASM scanner that never returns cannot be stopped: the limit is
+        // only checked between parser steps. A deadline means the caller is
+        // the UI thread, so the parse is left to the background one.
+        if limit.deadline.is_some() && self.language.is_wasm() {
+            return ParseOutcome::TimedOut;
+        }
         let old = if incremental {
             self.tree.as_ref()
         } else {

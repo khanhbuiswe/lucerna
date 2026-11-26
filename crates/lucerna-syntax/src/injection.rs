@@ -502,9 +502,9 @@ impl LayerParsers {
 /// result is `TimedOut`.
 ///
 /// With a deadline (the synchronous attempt on the UI thread), a WASM
-/// grammar not loaded yet is not loaded here: its region is skipped and the
-/// result is `TimedOut`, so the caller finishes the parse in the background,
-/// where the grammar loads.
+/// grammar is never loaded or run here, since a scanner that never returns
+/// cannot be stopped: its region is skipped and the result is `TimedOut`,
+/// so the caller finishes the parse in the background.
 ///
 /// `max_children` (tests only) stops the build the same way once that many
 /// layers are built, so the partial outcome can be tested without timing.
@@ -611,7 +611,7 @@ fn build(
             if language.is_failed() {
                 continue;
             }
-            if limit.deadline.is_some() && !language.grammar_ready() {
+            if limit.deadline.is_some() && language.is_wasm() {
                 outcome = ParseOutcome::TimedOut;
                 continue;
             }

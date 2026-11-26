@@ -358,7 +358,9 @@ pub(crate) fn visit_image_urls(blocks: &[Block], f: &mut impl FnMut(&str)) {
 }
 
 /// Capture spans of `text` in `language`; empty when the parse does not
-/// finish within [`SYNC_PARSE_BUDGET`] or the grammar fails.
+/// finish within [`SYNC_PARSE_BUDGET`] or the grammar fails. This runs on
+/// the UI thread, so a WASM (extension) grammar is never run here and its
+/// code shows unhighlighted.
 fn highlight(
     text: &str,
     language: &Arc<Language>,
