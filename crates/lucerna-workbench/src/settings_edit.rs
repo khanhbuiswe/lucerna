@@ -52,7 +52,7 @@ pub(crate) fn write_settings(path: &Path, edits: &[(&str, Value)]) -> Result<(),
 
 /// Writes a sibling temp file and renames it over `path` (over the file a
 /// symlink points to), so watchers see one complete change.
-fn write_atomically(path: &Path, contents: &str) -> io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, contents: &str) -> io::Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
         return Err(io::Error::new(

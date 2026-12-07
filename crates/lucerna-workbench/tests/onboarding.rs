@@ -15,7 +15,7 @@ use lucerna_theme::{IconThemeRegistry, ThemeRegistry};
 use lucerna_workbench::code_view::CodeView;
 use lucerna_workbench::{
     AppState, ConfigPaths, ConfigState, Host, OnboardingEvent, OnboardingPage, OpenMode, TabItem,
-    WindowSettings, Workbench, reload_config, watch_config,
+    WindowSettings, Workbench, reload_config, status_message, watch_config,
 };
 use tempfile::TempDir;
 
@@ -60,10 +60,20 @@ fn init(settings: Option<&str>, cx: &mut TestAppContext) -> TempDir {
 /// Opens the page with `settings` (none: no file) as the user
 /// `settings.json`.
 fn open<'a>(host: Host, settings: Option<&str>, cx: &'a mut TestAppContext) -> Page<'a> {
+    open_with_vscode(host, settings, None, cx)
+}
+
+/// Opens the page with an explicit VS Code `settings.json` path.
+fn open_with_vscode<'a>(
+    host: Host,
+    settings: Option<&str>,
+    vscode_path: Option<PathBuf>,
+    cx: &'a mut TestAppContext,
+) -> Page<'a> {
     let user = init(settings, cx);
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let settings = cx.new(|cx| WindowSettings::new(None, cx));
-        OnboardingPage::new(host, settings, window, cx)
+        OnboardingPage::new_with_vscode_path(host, settings, vscode_path, window, cx)
     });
     let events: Events = Arc::default();
     let sink = events.clone();
@@ -151,6 +161,11 @@ impl Page<'_> {
         let view = self.view.clone();
         self.cx.update(|_, cx| view.read(cx).focus_ring_shown())
     }
+
+    fn import_status(&mut self) -> String {
+        let view = self.view.clone();
+        self.cx.update(|_, cx| view.read(cx).import_status_text())
+    }
 }
 
 fn draw(cx: &mut VisualTestContext) {
@@ -178,6 +193,7 @@ fn draws_current_settings(cx: &mut TestAppContext) {
         "onboarding-font-size-minus",
         "onboarding-font-size-value",
         "onboarding-font-size-plus",
+        "onboarding-import-vscode",
         "onboarding-open-settings",
     ] {
         assert!(page.drawn(selector), "{selector} is drawn");
@@ -578,4 +594,154 @@ fn open_settings_from_tab_opens_the_file_in_the_workbench(cx: &mut TestAppContex
         ),
         other => panic!("the settings file is active, not {other:?}"),
     }
+}
+
+#[gpui::test]
+fn vscode_import_not_found_does_not_write(cx: &mut TestAppContext) {
+    let missing_dir = tempfile::tempdir().unwrap();
+    let missing = missing_dir.path().join("Code/User/settings.json");
+    let mut page = open_with_vscode(Host::Window, None, Some(missing), cx);
+    assert!(page.drawn("onboarding-import-vscode"));
+    assert_eq!(
+        page.import_status(),
+        "No settings.json found in VS Code user directory"
+    );
+    page.click("onboarding-import-vscode");
+    assert!(!page.settings_path().exists());
+}
+
+#[gpui::test]
+fn vscode_import_copies_supported_settings_and_reloads(cx: &mut TestAppContext) {
+    let vs_dir = tempfile::tempdir().unwrap();
+    let vs_path = vs_dir.path().join("settings.json");
+    std::fs::write(
+        &vs_path,
+        r#"{
+            "editor.fontFamily": "'JetBrains Mono', Menlo, monospace",
+            "editor.fontSize": 16,
+            "vim.enabled": true,
+            "editor.tabSize": 2,
+            "editor.lineHeight": 0,
+            "editor.defaultFormatter": "esbenp.prettier-vscode",
+            "workbench.colorTheme": "Default Dark Modern",
+            "github.copilot.enable": { "*": true },
+            "[rust]": {
+                "editor.tabSize": 4,
+                "rust-analyzer.check.command": "clippy"
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let mut page = open_with_vscode(Host::Window, Some(TEMPLATE), Some(vs_path), cx);
+    assert_eq!(
+        page.import_status(),
+        "Import supported settings from Visual Studio Code"
+    );
+
+    page.click("onboarding-import-vscode");
+
+    let file = page.file();
+    assert!(file.starts_with("// Lucerna user settings\n"), "{file}");
+    let json = page.json();
+    assert_eq!(json["editor.fontFamily"], "JetBrains Mono");
+    assert_eq!(json["editor.fontSize"], 16);
+    assert_eq!(json["vim.enabled"], true);
+    assert_eq!(json["editor.tabSize"], 2);
+    assert_eq!(json["[rust]"]["editor.tabSize"], 4);
+    assert!(json.get("editor.lineHeight").is_none());
+    assert!(json.get("editor.defaultFormatter").is_none());
+    assert!(json.get("workbench.colorTheme").is_none());
+    assert!(json.get("github.copilot.enable").is_none());
+    assert!(json["[rust]"].get("rust-analyzer.check.command").is_none());
+
+    assert_eq!(page.drawn_font_size(), Some(16));
+    assert!(page.vim_switch_on());
+    assert_eq!(
+        page.import_status(),
+        "Imported 5 settings (5 unsupported skipped)"
+    );
+}
+
+#[gpui::test]
+fn vscode_import_reimport_updates_settings(cx: &mut TestAppContext) {
+    let vs_dir = tempfile::tempdir().unwrap();
+    let vs_path = vs_dir.path().join("settings.json");
+    std::fs::write(&vs_path, r#"{"editor.fontSize": 15}"#).unwrap();
+
+    let mut page = open_with_vscode(Host::Window, Some(TEMPLATE), Some(vs_path.clone()), cx);
+    page.click("onboarding-import-vscode");
+    assert_eq!(page.drawn_font_size(), Some(15));
+
+    std::fs::write(&vs_path, r#"{"editor.fontSize": 19, "vim.enabled": true}"#).unwrap();
+    page.click("onboarding-import-vscode");
+    assert_eq!(page.drawn_font_size(), Some(19));
+    assert!(page.vim_switch_on());
+    assert_eq!(page.json()["editor.fontSize"], 19);
+    assert_eq!(page.json()["vim.enabled"], true);
+}
+
+#[gpui::test]
+fn vscode_import_broken_source_shows_error(cx: &mut TestAppContext) {
+    let vs_dir = tempfile::tempdir().unwrap();
+    let vs_path = vs_dir.path().join("settings.json");
+    std::fs::write(&vs_path, "{ \"editor.fontSize\": ").unwrap();
+
+    let mut page = open_with_vscode(Host::Window, Some(TEMPLATE), Some(vs_path), cx);
+    page.click("onboarding-import-vscode");
+    assert_eq!(page.file(), TEMPLATE);
+    assert!(
+        page.import_status()
+            .starts_with("Could not parse VS Code settings.json:"),
+        "{}",
+        page.import_status()
+    );
+}
+
+#[gpui::test]
+fn vscode_import_keyboard_triggers_import(cx: &mut TestAppContext) {
+    let vs_dir = tempfile::tempdir().unwrap();
+    let vs_path = vs_dir.path().join("settings.json");
+    std::fs::write(&vs_path, r#"{"editor.fontSize": 18, "vim.enabled": true}"#).unwrap();
+
+    let mut page = open_with_vscode(Host::Window, Some(TEMPLATE), Some(vs_path), cx);
+    // Focus starts on System; 4 tabs reach ImportVsCode (after −, +, Vim).
+    page.keys("tab tab tab tab enter");
+    assert_eq!(page.json()["editor.fontSize"], 18);
+    assert_eq!(page.json()["vim.enabled"], true);
+    assert_eq!(page.drawn_font_size(), Some(18));
+    assert!(page.vim_switch_on());
+}
+
+#[gpui::test]
+fn workbench_command_imports_vscode_settings(cx: &mut TestAppContext) {
+    let vs_dir = tempfile::tempdir().unwrap();
+    let vs_path = vs_dir.path().join("settings.json");
+    std::fs::write(&vs_path, r#"{"editor.tabSize": 2, "editor.fontSize": 17}"#).unwrap();
+
+    let b = bench(Some(TEMPLATE), cx);
+    let wb = b.wb.clone();
+    b.cx.update(|window, cx| {
+        wb.update(cx, |wb, cx| {
+            wb.import_vscode_settings_from(Some(vs_path), window, cx);
+        });
+    });
+    draw(b.cx);
+
+    let file = std::fs::read_to_string(b.user.path().join("settings.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(
+        &file
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    assert_eq!(json["editor.tabSize"], 2);
+    assert_eq!(json["editor.fontSize"], 17);
+
+    let msg = b.cx.update(|window, cx| {
+        status_message::current(window.window_handle().window_id(), cx).map(|m| m.to_string())
+    });
+    assert_eq!(msg.as_deref(), Some("Imported 2 settings from VS Code"));
 }
