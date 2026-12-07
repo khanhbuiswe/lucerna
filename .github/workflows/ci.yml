@@ -52,6 +52,7 @@ jobs:
             Cargo.lock \
             rust-toolchain.toml \
             scripts/bench-gate.sh \
+            scripts/bench-run.sh \
             scripts/gen-bench-repo.sh \
             .github/workflows/ci.yml)
           if [ -n "$changed" ]; then
@@ -76,20 +77,19 @@ jobs:
       # summary, and warn rather than block merges because shared GitHub
       # macos-15 runners exhibit 20-45% CPU throttling variance even on
       # identical binaries. Local `scripts/bench-gate.sh 15` remains strict.
-      # Benches are listed per crate so gpui-dependent crates are never built.
+      # scripts/bench-run.sh lists the benches (per crate, so gpui-dependent
+      # crates are never built). The base may predate it, so it runs from a
+      # copy; a bench the base lacks is skipped there and reported as NEW.
       - name: Compare with main baseline
         if: steps.scope.outputs.run == 'true'
         continue-on-error: true
         run: |
           PR_SHA=$(git rev-parse HEAD)
+          cp scripts/bench-run.sh "$RUNNER_TEMP/bench-run.sh"
           git checkout --force --detach refs/remotes/origin/pr-base
-          cargo bench -p lucerna-project --bench scan --bench fuzzy -- --save-baseline main
-          cargo bench -p lucerna-syntax --bench highlight -- --save-baseline main
-          cargo bench -p lucerna-text --bench reload -- --save-baseline main
+          sh "$RUNNER_TEMP/bench-run.sh" save
           git checkout --force --detach "$PR_SHA"
-          cargo bench -p lucerna-project --bench scan --bench fuzzy -- --baseline main
-          cargo bench -p lucerna-syntax --bench highlight -- --baseline main
-          cargo bench -p lucerna-text --bench reload -- --baseline main
+          scripts/bench-run.sh compare
           set +e
           summary=$(scripts/bench-gate.sh target/criterion 15 2>&1)
           status=$?
