@@ -56,3 +56,11 @@ cannot block merges without failing on noise. Decision (user): report only. The
 job writes the `bench-gate.sh` table to the job summary and raises a warning
 annotation when a bench is over 15% slower; it never fails the PR. A blocking
 gate would need a quieter measure, e.g. instruction counts on a Linux runner.
+
+## Update after merging main (PR #5)
+PR #5 landed on main first with the same idea: it measures the PR base and the
+PR in one job, writes the table to the job summary, marks the step
+`continue-on-error`, and skips the job when no benchmarked path changed. The
+merge keeps that job as it is and only replaces its inline `cargo bench` lines
+with `scripts/bench-run.sh`, so a bench the base lacks is skipped on the base
+and compared with `--baseline-lenient` (reported as NEW) instead of panicking.

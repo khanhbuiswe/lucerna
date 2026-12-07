@@ -165,3 +165,44 @@ fn bundled_languages_are_shared_across_registries() {
     let c = a.with_associations(Associations::default());
     assert!(Arc::ptr_eq(&rust(&a), &rust(&c)));
 }
+
+/// A WASM scanner cannot be stopped once it runs (the deadline is only
+/// checked between parser steps), so a budgeted parse, the one run on the
+/// UI thread, leaves WASM grammars to the background parse.
+#[test]
+fn budgeted_parse_never_runs_a_wasm_grammar() {
+    let language = Language::from_wasm_for_test("t-json-budget", &json_wasm(), "(string) @string");
+    let buffer = Buffer::from_bytes(br#"{"a": 1}"#, false).unwrap();
+    let snap = buffer.snapshot();
+    let mut state = SyntaxState::new(language, bundled()).expect("grammar loads");
+    let budget = Some(std::time::Duration::from_secs(60));
+    assert_eq!(state.parse(&snap, budget), ParseOutcome::TimedOut);
+    assert_eq!(state.reparse(&snap, budget, None), ParseOutcome::TimedOut);
+    assert_eq!(state.parse(&snap, None), ParseOutcome::Done);
+}
+
+#[test]
+fn budgeted_parse_never_runs_an_injected_wasm_grammar() {
+    let wasm = Language::from_wasm_for_test("tjson", &json_wasm(), "(string) @string");
+    let registry = Arc::new(LanguageRegistry::bundled_plus_for_test(wasm));
+    let markdown = registry
+        .language_by_name("markdown")
+        .expect("bundled markdown");
+    let text = "# T\n\n```tjson\n{\"a\": 1}\n```\n";
+    let buffer = Buffer::from_bytes(text.as_bytes(), false).unwrap();
+    let snap = buffer.snapshot();
+    // Loads the grammar first: only a loaded one would be parsed in budget.
+    let mut full = SyntaxState::new(markdown.clone(), registry.clone()).unwrap();
+    assert_eq!(full.parse(&snap, None), ParseOutcome::Done);
+    let json_layers = |s: &SyntaxState| {
+        s.layer_ranges()
+            .iter()
+            .filter(|r| r.iter().any(|r| text[r.clone()].contains("\"a\"")))
+            .count()
+    };
+    assert!(json_layers(&full) > 0, "{:?}", full.layer_ranges());
+    let mut budgeted = SyntaxState::new(markdown, registry).unwrap();
+    let outcome = budgeted.parse(&snap, Some(std::time::Duration::from_secs(60)));
+    assert_eq!(outcome, ParseOutcome::TimedOut);
+    assert_eq!(json_layers(&budgeted), 0, "{:?}", budgeted.layer_ranges());
+}

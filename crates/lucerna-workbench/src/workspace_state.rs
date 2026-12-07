@@ -208,12 +208,39 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = tmp_path(path);
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    replace_synced(&tmp_path(path), path, bytes)
 }
+
+/// Writes `bytes` to `tmp`, flushes it to disk, renames it over `path` and
+/// flushes the folder. Without the flushes, a power loss or kernel panic
+/// after the rename can leave `path` empty or cut short, with the previous
+/// good copy already gone. `tmp` is removed when a step fails.
+pub(crate) fn replace_synced(tmp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let write = || -> io::Result<()> {
+        let mut file = std::fs::File::create(tmp)?;
+        io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()?;
+        std::fs::rename(tmp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(tmp);
+    })?;
+    sync_dir(path);
+    Ok(())
+}
+
+/// Best effort: makes the rename that created `path` durable.
+#[cfg(unix)]
+fn sync_dir(path: &Path) {
+    if let Some(dir) = path.parent()
+        && let Ok(dir) = std::fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_: &Path) {}
 
 /// The temporary file [`write_atomic`] writes before renaming it over
 /// `path`: `<path>.<pid>.tmp`, so two processes writing at once do not

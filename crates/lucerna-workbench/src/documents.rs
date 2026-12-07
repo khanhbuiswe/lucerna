@@ -2797,12 +2797,13 @@ impl Documents {
             .as_ref()
             .filter(|s| incremental && Arc::ptr_eq(s.language(), &language))
             .and_then(|s| catch_panic("fork syntax", || s.fork()).ok());
-        // A WASM grammar's first load compiles a module, far over the sync
-        // budget: it happens in the background job. Otherwise, on the UI
-        // thread, a panic in the grammar must not take the app down (spec
-        // §7); it is logged and the file shows as plain text. An injected
-        // language whose WASM grammar is not loaded yet makes the sync parse
-        // time out, so it loads here too.
+        // A WASM grammar is never loaded or run on the UI thread: loading
+        // compiles a module, far over the sync budget, and a scanner that
+        // never returns could not be stopped. A budgeted parse of a WASM
+        // language (or with an injected one) times out, so it runs in the
+        // background job. Otherwise, on the UI thread, a panic in the grammar
+        // must not take the app down (spec §7); it is logged and the file
+        // shows as plain text.
         let mut started = None;
         if try_sync && language.grammar_ready() {
             let seed = seed.take();

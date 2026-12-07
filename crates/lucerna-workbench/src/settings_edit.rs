@@ -66,10 +66,7 @@ fn write_atomically(path: &Path, contents: &str) -> io::Result<()> {
         name.to_string_lossy(),
         std::process::id()
     ));
-    std::fs::write(&temp, contents)?;
-    std::fs::rename(&temp, &target).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temp);
-    })
+    crate::workspace_state::replace_synced(&temp, &target, contents.as_bytes())
 }
 
 /// `text` (a JSONC object) with each top-level key of `edits` set, in
