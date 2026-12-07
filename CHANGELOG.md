@@ -3,6 +3,33 @@
 Each release's section below is copied into its GitHub Release page by
 `.github/workflows/release.yml`. A release fails if its version has no section here.
 
+## [0.3.0] - 2026-12-07
+
+### Added
+
+- Import settings from Visual Studio Code. The Get Started page now includes an Import Settings
+  section that detects VS Code's user `settings.json` in the background and imports supported
+  editor settings with one click (normalizing CSS font fallback lists, `editor.lineHeight`,
+  `editor.fontSize`, and `vim.enabled`, merging `[lang]` and object entries, and preserving
+  comments and formatting while skipping unsupported and extension-specific keys). The same import
+  is also available from the Command Palette as **Preferences: Import Settings from VS Code**.
+
+### Fixed
+
+- WASM tree-sitter grammars (and injected WASM layers) no longer run on the UI thread, preventing
+  the editor from freezing when a grammar scanner stalls.
+- Saving a file with multiple hard links now writes a full temporary copy next to the file before
+  overwriting it in place, so a full disk or mid-write crash cannot leave the file empty or
+  truncated.
+- Hot exit backups and `settings.json` are now flushed (`fsync`) to disk before replacing the
+  previous copy, preventing empty or truncated files after a power loss or kernel panic.
+- A replayed macOS FSEvents creation event for a newly watched folder root no longer triggers a
+  full rescan when a new file arrives in the same batch.
+
+### Security
+
+- Updated `wasmtime` to 48.0.11 and `url` to 2.5.9 to address RustSec security advisories.
+
 ## [0.2.1] - 2026-11-19
 
 ### Fixed
@@ -103,6 +130,7 @@ Each release's section below is copied into its GitHub Release page by
 
 First release, for macOS on Apple silicon.
 
+[0.3.0]: https://github.com/khanhbuiswe/lucerna/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/khanhbuiswe/lucerna/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/khanhbuiswe/lucerna/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/khanhbuiswe/lucerna/compare/v0.1.0...v0.1.1
