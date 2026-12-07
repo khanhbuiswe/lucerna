@@ -9,5 +9,7 @@ mod when;
 pub use error::SettingsError;
 pub use keymap::{KeyBinding, Keymap, Keystroke, Resolution, parse_keys};
 pub use scope::is_app_scope;
-pub use store::{Layer, SettingsStore, SettingsView, WorkspaceLayer};
+pub use store::{
+    Layer, SettingsStore, SettingsView, WorkspaceLayer, default_setting_keys, parse_jsonc_object,
+};
 pub use when::{Context, ContextValue, WhenExpr, parse_when};

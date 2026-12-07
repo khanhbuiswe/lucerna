@@ -70,6 +70,7 @@ pub mod untitled;
 mod vim;
 mod vim_ex;
 mod vim_indicator;
+pub mod vscode_import;
 mod watch_status;
 mod welcome;
 pub mod window_choice;

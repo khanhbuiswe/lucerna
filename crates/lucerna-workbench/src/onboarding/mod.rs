@@ -11,28 +11,33 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    KeyDownEvent, ParentElement, Render, Styled, Subscription, WeakEntity, Window, div, prelude::*,
-    px, svg,
+    KeyDownEvent, ParentElement, Render, Styled, Subscription, Task, WeakEntity, Window, div,
+    prelude::*, px, svg,
 };
 use lucerna_settings::{Context as WhenContext, ContextValue, Keystroke, Resolution};
 use serde_json::json;
 
 use crate::WindowSettings;
-use crate::config_files::{ConfigPaths, ConfigState, USER_SETTINGS_TEMPLATE, create_if_missing};
+use crate::config_files::{
+    ConfigFile, ConfigPaths, ConfigState, USER_SETTINGS_TEMPLATE, create_if_missing, record_error,
+    reload_config,
+};
 use crate::layout::{color, title_bar};
 use crate::settings_edit::save_user_settings;
 use crate::ui::{
     GRID, UI_FONT_FAMILY, UI_FONT_SIZE, UI_FONT_SIZE_SMALL, UI_FONT_SIZE_STATUS, list_button,
     number_stepper, primary_text_button, section_header, segmented_control, segmented_group,
-    setting_row, switch, theme_preview, warning_row,
+    setting_row, switch, text_button, theme_preview, warning_row,
 };
-use crate::{AppState, CommandRegistry, Workbench, icons, keys};
+use crate::vscode_import::{self, ImportError};
+use crate::{AppState, CommandRegistry, Workbench, icons, keys, status_message};
 use model::{
     FONT_SIZE_KEY, FONT_SIZE_MAX, FONT_SIZE_MIN, ThemeMode, current_font_size, current_mode,
     mode_edits, preview_themes, stepped_font_size,
 };
 
 const FINISH: &str = "lucerna.onboarding.finish";
+const IMPORT_VSCODE: &str = "lucerna.importVsCodeSettings";
 const OPEN_SETTINGS: &str = "workbench.action.openSettingsJson";
 const OPEN_ONBOARDING: &str = "lucerna.openOnboarding";
 const ABOUT: &str = "workbench.action.showAboutDialog";
@@ -79,11 +84,12 @@ enum Control {
     FontSizeMinus,
     FontSizePlus,
     Vim,
+    ImportVsCode,
     OpenSettings,
 }
 
 /// The controls in focus order.
-const FOCUS_ORDER: [Control; 8] = [
+const FOCUS_ORDER: [Control; 9] = [
     Control::Finish,
     Control::Theme(ThemeMode::Light),
     Control::Theme(ThemeMode::Dark),
@@ -91,8 +97,19 @@ const FOCUS_ORDER: [Control; 8] = [
     Control::FontSizeMinus,
     Control::FontSizePlus,
     Control::Vim,
+    Control::ImportVsCode,
     Control::OpenSettings,
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ImportState {
+    Checking,
+    NotFound,
+    Ready,
+    Importing,
+    Done { imported: usize, skipped: usize },
+    Error(String),
+}
 
 pub struct OnboardingPage {
     host: Host,
@@ -113,6 +130,9 @@ pub struct OnboardingPage {
     title_bar_pressed: Rc<Cell<bool>>,
     /// The window's settings: the section headers use its editor font.
     window_settings: Entity<WindowSettings>,
+    vscode_path: Option<PathBuf>,
+    import_state: ImportState,
+    _import_task: Option<Task<()>>,
     _settings: Subscription,
 }
 
@@ -128,6 +148,21 @@ impl OnboardingPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let vscode_path = (!cx.background_executor().is_test())
+            .then(vscode_import::default_vscode_settings_path)
+            .flatten();
+        Self::new_with_vscode_path(host, settings, vscode_path, window, cx)
+    }
+
+    /// Like [`OnboardingPage::new`], with an explicit VS Code `settings.json`
+    /// path (for tests).
+    pub fn new_with_vscode_path(
+        host: Host,
+        settings: Entity<WindowSettings>,
+        vscode_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         if host == Host::Window {
             crate::config_files::follow_system_appearance(window, cx);
         }
@@ -139,6 +174,24 @@ impl OnboardingPage {
             .iter()
             .position(|c| *c == Control::Theme(mode))
             .unwrap_or(0);
+        let (import_state, import_task) = match vscode_path.clone() {
+            Some(path) => {
+                let task = cx.spawn(async move |this, cx| {
+                    let exists = cx.background_spawn(async move { path.is_file() }).await;
+                    this.update(cx, |page, cx| {
+                        page.import_state = if exists {
+                            ImportState::Ready
+                        } else {
+                            ImportState::NotFound
+                        };
+                        cx.notify();
+                    })
+                    .ok();
+                });
+                (ImportState::Checking, Some(task))
+            }
+            None => (ImportState::NotFound, None),
+        };
         OnboardingPage {
             host,
             focus,
@@ -150,7 +203,24 @@ impl OnboardingPage {
             drawn_font_size: None,
             title_bar_pressed: Rc::default(),
             window_settings: settings,
+            vscode_path,
+            import_state,
+            _import_task: import_task,
             _settings: cx.observe_global::<AppState>(|_, cx| cx.notify()),
+        }
+    }
+
+    /// The status line shown under Visual Studio Code in the import section.
+    pub fn import_status_text(&self) -> String {
+        match &self.import_state {
+            ImportState::Checking => "Looking for Visual Studio Code settings...".to_string(),
+            ImportState::NotFound => "No settings.json found in VS Code user directory".to_string(),
+            ImportState::Ready => "Import supported settings from Visual Studio Code".to_string(),
+            ImportState::Importing => "Importing settings from Visual Studio Code...".to_string(),
+            ImportState::Done { imported, skipped } => {
+                vscode_import::status_summary(*imported, *skipped)
+            }
+            ImportState::Error(msg) => msg.clone(),
         }
     }
 
@@ -193,6 +263,7 @@ impl OnboardingPage {
                     .unwrap_or(false);
                 self.save(&[(VIM_KEY, json!(!on))], cx);
             }
+            Control::ImportVsCode => self.import_vscode(cx),
             Control::OpenSettings => self.open_settings(cx),
         }
     }
@@ -260,6 +331,63 @@ impl OnboardingPage {
             }
         }
         cx.notify();
+    }
+
+    fn import_vscode(&mut self, cx: &mut Context<Self>) {
+        if !matches!(
+            self.import_state,
+            ImportState::Ready | ImportState::Done { .. } | ImportState::Error(_)
+        ) {
+            return;
+        }
+        let Some(source) = self.vscode_path.clone() else {
+            return;
+        };
+        let target = cx
+            .try_global::<ConfigState>()
+            .map(|state| state.paths().user_settings())
+            .unwrap_or_else(|| ConfigPaths::user_only().user_settings());
+        self.import_state = ImportState::Importing;
+        cx.notify();
+        self._import_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn({
+                    let target = target.clone();
+                    async move { vscode_import::import_from_file(&source, &target) }
+                })
+                .await;
+            this.update(cx, |page, cx| {
+                match result {
+                    Ok(res) => {
+                        if res.imported > 0 {
+                            reload_config(&[target], cx);
+                        }
+                        page.warning = None;
+                        page.import_state = ImportState::Done {
+                            imported: res.imported,
+                            skipped: res.skipped,
+                        };
+                    }
+                    Err(ImportError::TargetWrite(err)) => {
+                        if cx.has_global::<ConfigState>() {
+                            record_error(ConfigFile::UserSettings, target, err.clone(), cx);
+                        }
+                        if page.host == Host::Window {
+                            page.warning =
+                                Some("settings.json has errors; fix it to save changes".into());
+                        }
+                        page.import_state = ImportState::Error(format!(
+                            "Could not update Lucerna settings.json: {err}"
+                        ));
+                    }
+                    Err(err) => {
+                        page.import_state = ImportState::Error(err.to_string());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// As a window root, runs keys bound to a page command; then moves
@@ -548,6 +676,116 @@ impl OnboardingPage {
             .into_any_element()
     }
 
+    fn render_import(&self, cx: &mut Context<Self>) -> AnyElement {
+        let ui = &cx.global::<AppState>().theme.ui;
+        let disabled = matches!(
+            self.import_state,
+            ImportState::Checking | ImportState::NotFound | ImportState::Importing
+        );
+        let label = match self.import_state {
+            ImportState::Done { imported, .. } if imported > 0 => "Re-import",
+            ImportState::Importing => "Importing...",
+            _ => "Import",
+        };
+        let button = ring(
+            text_button("onboarding-import-vscode", label, cx),
+            self.is_focused(Control::ImportVsCode),
+            Ring::Border,
+            cx,
+        )
+        .relative()
+        .when(disabled, |b| {
+            b.opacity(0.4)
+                .cursor_default()
+                .child(div().absolute().inset_0().occlude())
+        })
+        .on_click(cx.listener(|page, _, _, cx| page.click(Control::ImportVsCode, cx)));
+
+        let status_text = self.import_status_text();
+        let status = match &self.import_state {
+            ImportState::Done { imported, .. } if *imported > 0 => div()
+                .debug_selector(|| "onboarding-import-vscode-status".into())
+                .flex()
+                .items_center()
+                .gap(px(1.5 * GRID))
+                .text_size(px(UI_FONT_SIZE_SMALL))
+                .text_color(color(ui.status_created))
+                .child(
+                    svg()
+                        .data(icons::CHECK)
+                        .flex_none()
+                        .size(px(UI_FONT_SIZE_SMALL))
+                        .text_color(color(ui.status_created)),
+                )
+                .child(div().min_w_0().child(status_text))
+                .into_any_element(),
+            ImportState::Error(_) => div()
+                .debug_selector(|| "onboarding-import-vscode-status".into())
+                .flex()
+                .items_start()
+                .gap(px(1.5 * GRID))
+                .text_size(px(UI_FONT_SIZE_SMALL))
+                .text_color(color(ui.warning))
+                .child(
+                    svg()
+                        .data(icons::TRIANGLE_ALERT)
+                        .flex_none()
+                        .mt(px(1.))
+                        .size(px(UI_FONT_SIZE_SMALL))
+                        .text_color(color(ui.warning)),
+                )
+                .child(div().flex_1().min_w_0().child(status_text))
+                .into_any_element(),
+            _ => div()
+                .debug_selector(|| "onboarding-import-vscode-status".into())
+                .text_size(px(UI_FONT_SIZE_SMALL))
+                .text_color(color(ui.text_muted))
+                .child(status_text)
+                .into_any_element(),
+        };
+
+        let row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4. * GRID))
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(GRID / 2.))
+                    .child(
+                        div()
+                            .text_size(px(UI_FONT_SIZE))
+                            .text_color(color(
+                                if matches!(self.import_state, ImportState::NotFound) {
+                                    ui.text_muted
+                                } else {
+                                    ui.text
+                                },
+                            ))
+                            .child("Visual Studio Code"),
+                    )
+                    .child(status),
+            )
+            .child(div().flex_none().child(button));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(3. * GRID))
+            .child(section_header(
+                "Import Settings",
+                self.window_settings.read(cx).view(cx),
+                cx,
+            ))
+            .child(row)
+            .into_any_element()
+    }
+
     fn render_open_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let keys = cx.global::<AppState>().keymap.label_for(OPEN_SETTINGS);
         list_button(
@@ -587,6 +825,7 @@ impl Render for OnboardingPage {
         let header = self.render_header(cx);
         let theme = self.render_theme(mode, cx);
         let editor = self.render_editor(cx);
+        let import = self.render_import(cx);
         let open_settings = self.render_open_settings(cx);
         div()
             .id("onboarding")
@@ -627,6 +866,7 @@ impl Render for OnboardingPage {
                                 .child(rule(cx))
                                 .child(theme)
                                 .child(editor)
+                                .child(import)
                                 .child(rule(cx))
                                 .child(open_settings),
                         ),
@@ -665,11 +905,17 @@ pub(crate) fn tab_page(
     page
 }
 
-/// Help: Get Started, and Finish (`cmd+enter` while the page has focus).
+/// Help: Get Started, Import Settings from VS Code, and Finish (`cmd+enter`
+/// while the page has focus).
 pub(crate) fn register_commands(commands: &mut CommandRegistry) {
     commands.register(OPEN_ONBOARDING, "Help: Get Started", |wb, _, window, cx| {
         wb.show_onboarding(window, cx)
     });
+    commands.register(
+        IMPORT_VSCODE,
+        "Preferences: Import Settings from VS Code",
+        |wb, _, window, cx| wb.import_vscode_settings(window, cx),
+    );
     commands.register_when(
         FINISH,
         "Get Started: Finish",
@@ -700,6 +946,75 @@ impl Workbench {
             m.remove(id);
         });
         self.refocus_if_hidden(window, cx);
+    }
+
+    /// Imports supported settings from the standard VS Code `settings.json`
+    /// and shows the outcome in the status bar.
+    pub fn import_vscode_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.import_vscode_settings_from(vscode_import::default_vscode_settings_path(), window, cx);
+    }
+
+    /// Imports supported settings from `source` into the user's `settings.json`
+    /// off the UI thread, reloading on success and reporting the result in
+    /// the status bar.
+    pub fn import_vscode_settings_from(
+        &mut self,
+        source: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let window_id = window.window_handle().window_id();
+        let Some(source) = source else {
+            status_message::show(window_id, "VS Code settings.json not found", cx);
+            return;
+        };
+        let target = cx
+            .try_global::<ConfigState>()
+            .map(|state| state.paths().user_settings())
+            .unwrap_or_else(|| ConfigPaths::user_only().user_settings());
+        cx.spawn(async move |_, cx| {
+            let outcome = cx
+                .background_spawn({
+                    let target = target.clone();
+                    async move {
+                        if !source.is_file() {
+                            return Ok(None);
+                        }
+                        vscode_import::import_from_file(&source, &target).map(Some)
+                    }
+                })
+                .await;
+            cx.update(|cx| match outcome {
+                Ok(None) => status_message::show(window_id, "VS Code settings.json not found", cx),
+                Ok(Some(res)) if res.imported > 0 => {
+                    reload_config(&[target], cx);
+                    let msg = format!(
+                        "Imported {} from VS Code",
+                        if res.imported == 1 {
+                            "1 setting".to_string()
+                        } else {
+                            format!("{} settings", res.imported)
+                        }
+                    );
+                    status_message::show(window_id, msg, cx);
+                }
+                Ok(Some(_)) => {
+                    status_message::show(window_id, "No supported VS Code settings to import", cx);
+                }
+                Err(ImportError::TargetWrite(err)) => {
+                    if cx.has_global::<ConfigState>() {
+                        record_error(ConfigFile::UserSettings, target, err.clone(), cx);
+                    }
+                    status_message::show(
+                        window_id,
+                        format!("Could not update Lucerna settings.json: {err}"),
+                        cx,
+                    );
+                }
+                Err(err) => status_message::show(window_id, err.to_string(), cx),
+            });
+        })
+        .detach();
     }
 
     /// The Get Started tab's page, once it has been shown.

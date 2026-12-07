@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
 use jsonc_parser::ast;
 use jsonc_parser::common::{Range, Ranged};
 use jsonc_parser::{CollectOptions, CommentCollectionStrategy, ParseOptions, parse_to_ast};
@@ -216,6 +219,26 @@ fn lookup<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
         current = current.as_object()?.get(part)?;
     }
     Some(current)
+}
+
+/// Parses a JSONC settings object into a top-level map; empty or comment-only
+/// text returns an empty map.
+pub fn parse_jsonc_object(text: &str) -> Result<Map<String, Value>, SettingsError> {
+    parse_object(text)
+}
+
+/// Top-level setting keys defined in the bundled `default-settings.json`,
+/// excluding `[language]` override blocks.
+pub fn default_setting_keys() -> &'static BTreeSet<String> {
+    static DEFAULT_KEYS: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
+        parse_object(include_str!("../assets/default-settings.json"))
+            .expect("bundled default-settings.json is valid")
+            .into_iter()
+            .map(|(k, _)| k)
+            .filter(|k| !k.starts_with('['))
+            .collect()
+    });
+    &DEFAULT_KEYS
 }
 
 fn parse_object(text: &str) -> Result<Map<String, Value>, SettingsError> {
@@ -460,5 +483,29 @@ mod tests {
         let empty = WorkspaceLayer::parse("// nothing").unwrap();
         assert_eq!(empty, WorkspaceLayer::default());
         assert!(empty.app_scope_keys().is_empty());
+    }
+
+    #[test]
+    fn parse_jsonc_object_handles_comments_and_errors() {
+        let map = parse_jsonc_object("// header\n{\"a\": 1, /* mid */ \"b\": true,}\n").unwrap();
+        assert_eq!(map.get("a"), Some(&Value::from(1)));
+        assert_eq!(map.get("b"), Some(&Value::from(true)));
+
+        assert!(parse_jsonc_object("// empty").unwrap().is_empty());
+        assert!(parse_jsonc_object("[1, 2]").is_err());
+        assert_eq!(
+            parse_jsonc_object("{\n\"a\": 1\n\"b\": 2\n}")
+                .unwrap_err()
+                .line,
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn default_setting_keys_lists_bundled_keys_without_language_sections() {
+        let keys = default_setting_keys();
+        assert!(keys.contains("editor.fontSize"));
+        assert!(keys.contains("files.autoSave"));
+        assert!(!keys.contains("[python]"));
     }
 }
